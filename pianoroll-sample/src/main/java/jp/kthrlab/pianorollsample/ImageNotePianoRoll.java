@@ -55,6 +55,7 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
         int notenum;
         NoteFigure figure;
         boolean hasDot;
+        boolean hasStaccato;
         int beamLevel; // 0: なし, 1: 8分音符, 2: 16分音符
         boolean isUpward;
         float stemBaseX;
@@ -94,34 +95,21 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
      * 指定された小節インデックスの開始Tickを返す（弱起対応）
      */
     public long getMeasureStartTick(int measureIdx, long measureTicks) {
-        if (pickupTicks <= 0) {
-            return (long) measureIdx * measureTicks;
-        } else {
-            if (measureIdx <= 0) return 0;
-            return pickupTicks + (long) (measureIdx - 1) * measureTicks;
-        }
+        return ScoreNotationHelper.getMeasureStartTick(measureIdx, measureTicks, pickupTicks);
     }
 
     /**
      * 指定された小節インデックスの小節Tick長を返す（弱起小節は pickupTicks 分の長さ）
      */
     public long getMeasureTicksLength(int measureIdx, long measureTicks) {
-        if (pickupTicks > 0 && measureIdx == 0) {
-            return pickupTicks;
-        }
-        return measureTicks;
+        return ScoreNotationHelper.getMeasureTicksLength(measureIdx, measureTicks, pickupTicks);
     }
 
     /**
      * 指定されたTickがどの小節に属するかを返す（弱起対応）
      */
     public int getMeasureIndex(long tick, long measureTicks) {
-        if (pickupTicks <= 0) {
-            return (int) (tick / measureTicks);
-        } else {
-            if (tick < pickupTicks) return 0;
-            return 1 + (int) ((tick - pickupTicks) / measureTicks);
-        }
+        return ScoreNotationHelper.getMeasureIndex(tick, measureTicks, pickupTicks);
     }
 
     public HandMode getHandMode() {
@@ -539,27 +527,6 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
     }
 
     /**
-     *  指定されたノートから、同じパート内で次に onset が異なるノートまでのtickを求める。
-     */
-    private long getStepTicks(MutableNote note, MutableNote[] allNotes) {
-        long currentOnset = note.onset();
-        long nextOnset = -1;
-        for (MutableNote other : allNotes) {
-            if (other.onset() > currentOnset) {
-                if (nextOnset == -1 || other.onset() < nextOnset) {
-                    nextOnset = other.onset();
-                }
-            }
-        }
-        if (nextOnset != -1) {
-            return nextOnset - currentOnset;
-        } else {
-            // 次の音符がない場合は、offset - onsetを使用するが、最低でも480
-            return Math.max(note.offset() - note.onset(), 480);
-        }
-    }
-
-    /**
      * MIDIデータから指定した小節の楽譜をリアルタイムに自動描画する。
      */
     private void drawMidiMeasureScore(int measureIdx, float absoluteY) {
@@ -686,56 +653,16 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
                         }
                     }
 
-                    // 音符の長さ（音価）と付点判定
-                    long stepTicks = getStepTicks(note, part.getNoteOnlyList());
+                    // 音符の長さ（音価）と付点・スタッカート判定
+                    long stepTicks = ScoreNotationHelper.computeStepTicksInMeasure(
+                            note, part.getNoteOnlyList(), T_start + measureTicks);
                     double intervalDur = (double) stepTicks / division;
                     double actualDur = (double) (note.offset() - note.onset()) / division;
 
-                    double duration;
-                    if (intervalDur >= 0.85 && actualDur <= intervalDur - 0.4) {
-                        if (actualDur >= 2.5) duration = 3.0;
-                        else if (actualDur >= 1.75) duration = 2.0;
-                        else if (actualDur >= 1.25) duration = 1.5;
-                        else if (actualDur >= 0.75) duration = 1.0;
-                        else duration = 0.5;
-                    } else {
-                        duration = intervalDur;
-                    }
-
-                    NoteFigure figure;
-                    boolean hasDot = false;
-
-                    if (duration >= 5.5) {
-                        figure = NoteFigure.WHOLE;
-                        hasDot = true;
-                    } else if (duration >= 3.5) {
-                        figure = NoteFigure.WHOLE;
-                        hasDot = false;
-                    } else if (duration >= 2.5) {
-                        figure = NoteFigure.HALF;
-                        hasDot = true;
-                    } else if (duration >= 1.75) {
-                        figure = NoteFigure.HALF;
-                        hasDot = false;
-                    } else if (duration >= 1.25) {
-                        figure = NoteFigure.QUARTER;
-                        hasDot = true;
-                    } else if (duration >= 0.85) {
-                        figure = NoteFigure.QUARTER;
-                        hasDot = false;
-                    } else if (duration >= 0.625) {
-                        figure = NoteFigure.EIGHTH;
-                        hasDot = true;
-                    } else if (duration >= 0.375) {
-                        figure = NoteFigure.EIGHTH;
-                        hasDot = false;
-                    } else if (duration >= 0.31) {
-                        figure = NoteFigure.SIXTEENTH;
-                        hasDot = true;
-                    } else {
-                        figure = NoteFigure.SIXTEENTH;
-                        hasDot = false;
-                    }
+                    ScoreNotationHelper.QuantizedNote quantized =
+                            ScoreNotationHelper.quantizeNoteDuration(actualDur, intervalDur);
+                    NoteFigure figure = quantized.figure;
+                    boolean hasDot = quantized.hasDot;
 
                     stroke(30);
                     fill(30);
@@ -1084,63 +1011,8 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
             }
         }
 
-        List<RestItem> rests = new ArrayList<>();
-        if (measureNotes.isEmpty()) {
-            // 1小節まるごと休み（全休符）
-            rests.add(new RestItem(T_start, (double) beatNum, true));
-        } else {
-            measureNotes.sort((a, b) -> Long.compare(a.onset(), b.onset()));
-
-            List<Long> uniqueOnsets = new ArrayList<>();
-            Map<Long, Long> onsetToMaxOffset = new HashMap<>();
-            for (MutableNote note : measureNotes) {
-                long o = note.onset();
-                long off = note.offset();
-                if (!onsetToMaxOffset.containsKey(o)) {
-                    uniqueOnsets.add(o);
-                    onsetToMaxOffset.put(o, off);
-                } else {
-                    if (off > onsetToMaxOffset.get(o)) {
-                        onsetToMaxOffset.put(o, off);
-                    }
-                }
-            }
-
-            // A. 小節頭の休符
-            long firstOnset = uniqueOnsets.get(0);
-            long preGapTicks = firstOnset - T_start;
-            double preGapDur = (double) preGapTicks / division;
-            if (preGapDur >= 0.35) {
-                rests.add(new RestItem(T_start, preGapDur, false));
-            }
-
-            // B. 音符間および小節末までの休符
-            for (int i = 0; i < uniqueOnsets.size(); i++) {
-                long curOnset = uniqueOnsets.get(i);
-                long maxOff = onsetToMaxOffset.get(curOnset);
-                long nextStart = (i + 1 < uniqueOnsets.size()) ? uniqueOnsets.get(i + 1) : (T_start + measureTicks);
-
-                double rawDur = (double) (maxOff - curOnset) / division;
-                double intervalDur = (double) (nextStart - curOnset) / division;
-
-                if (intervalDur >= 0.85 && rawDur <= intervalDur - 0.4) {
-                    double noteDur;
-                    if (rawDur >= 2.5) noteDur = 3.0;
-                    else if (rawDur >= 1.75) noteDur = 2.0;
-                    else if (rawDur >= 1.25) noteDur = 1.5;
-                    else if (rawDur >= 0.75) noteDur = 1.0;
-                    else noteDur = 0.5;
-
-                    if (noteDur < intervalDur) {
-                        double restDur = intervalDur - noteDur;
-                        if (restDur >= 0.35) {
-                            long restOnset = curOnset + (long) (noteDur * division);
-                            rests.add(new RestItem(restOnset, restDur, false));
-                        }
-                    }
-                }
-            }
-        }
+        List<RestItem> rests = ScoreNotationHelper.buildMeasureRests(
+                measureNotes, T_start, measureTicks, division, beatNum);
 
         // 休符を描画
         for (RestItem rest : rests) {
@@ -1177,62 +1049,14 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
                     int diff = step - centerStep; 
                     float noteY = staffCenterY - diff * 4.0f;
 
-                    // 音符の長さ（音価）と付点判定
-                    long stepTicks = getStepTicks(note, part.getNoteOnlyList());
+                    // 音符の長さ（音価）と付点・スタッカート判定
+                    long stepTicks = ScoreNotationHelper.computeStepTicksInMeasure(
+                            note, part.getNoteOnlyList(), T_start + measureTicks);
                     double intervalDur = (double) stepTicks / division;
                     double actualDur = (double) (note.offset() - note.onset()) / division;
 
-                    double duration;
-                    if (intervalDur >= 0.85 && actualDur <= intervalDur - 0.4) {
-                        if (actualDur >= 2.5) duration = 3.0;
-                        else if (actualDur >= 1.75) duration = 2.0;
-                        else if (actualDur >= 1.25) duration = 1.5;
-                        else if (actualDur >= 0.75) duration = 1.0;
-                        else if (actualDur >= 0.35) duration = 0.5;
-                        else duration = 0.25;
-                    } else {
-                        duration = intervalDur;
-                    }
-
-                    NoteFigure figure;
-                    boolean hasDot = false;
-                    int beamLevel = 0; // 0:なし, 1:8分音符(1本), 2:16分音符(2本)
-
-                    if (duration >= 5.5) {
-                        figure = NoteFigure.WHOLE;
-                        hasDot = true; // 付点全音符 (6拍など)
-                    } else if (duration >= 3.5) {
-                        figure = NoteFigure.WHOLE;
-                        hasDot = false; // 全音符 (4拍)
-                    } else if (duration >= 2.5) {
-                        figure = NoteFigure.HALF;
-                        hasDot = true; // 付点2分音符 (3拍)
-                    } else if (duration >= 1.75) {
-                        figure = NoteFigure.HALF;
-                        hasDot = false; // 2分音符 (2拍)
-                    } else if (duration >= 1.25) {
-                        figure = NoteFigure.QUARTER;
-                        hasDot = true; // 付点4分音符 (1.5拍)
-                    } else if (duration >= 0.85) {
-                        figure = NoteFigure.QUARTER;
-                        hasDot = false; // 4分音符 (1拍)
-                    } else if (duration >= 0.625) {
-                        figure = NoteFigure.EIGHTH;
-                        hasDot = true; // 付点8分音符 (0.75拍)
-                        beamLevel = 1;
-                    } else if (duration >= 0.375) {
-                        figure = NoteFigure.EIGHTH;
-                        hasDot = false; // 8分音符 (0.5拍)
-                        beamLevel = 1;
-                    } else if (duration >= 0.31) {
-                        figure = NoteFigure.SIXTEENTH;
-                        hasDot = true; // 付点16分音符 (0.375拍)
-                        beamLevel = 2;
-                    } else {
-                        figure = NoteFigure.SIXTEENTH;
-                        hasDot = false; // 16分音符 (0.25拍以下)
-                        beamLevel = 2;
-                    }
+                    ScoreNotationHelper.QuantizedNote quantized =
+                            ScoreNotationHelper.quantizeNoteDuration(actualDur, intervalDur);
 
                     DrawNoteInfo info = new DrawNoteInfo();
                     info.note = note;
@@ -1241,9 +1065,10 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
                     info.step = step;
                     info.diff = diff;
                     info.notenum = notenum;
-                    info.figure = figure;
-                    info.hasDot = hasDot;
-                    info.beamLevel = beamLevel;
+                    info.figure = quantized.figure;
+                    info.hasDot = quantized.hasDot;
+                    info.hasStaccato = quantized.hasStaccato;
+                    info.beamLevel = quantized.beamLevel;
                     info.isUpward = (step < centerStep);
 
                     noteInfos.add(info);
@@ -1433,6 +1258,22 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
                 ellipse(dotX, dotY, 3.2f, 3.2f);
                 popStyle();
             }
+
+            // スタッカート記号（符頭の反対側＝符幹と逆側に黒点を描画、五線との重なり回避）
+            if (n.hasStaccato) {
+                pushStyle();
+                noStroke();
+                fill(35);
+                boolean dotBelow = n.isUpward;
+                boolean onLine = (Math.abs(n.diff) % 2 == 0);
+                boolean innerStaffCollision = onLine && (
+                        (dotBelow && n.diff > -4 && n.diff <= 4) ||
+                        (!dotBelow && n.diff < 4 && n.diff >= -4));
+                float staccatoOffset = innerStaffCollision ? 11.5f : 8.0f;
+                float staccatoY = n.noteY + (dotBelow ? staccatoOffset : -staccatoOffset);
+                ellipse(n.noteX, staccatoY, 3.2f, 3.2f);
+                popStyle();
+            }
         }
 
         // 2. 符幹（Stem）の描画
@@ -1604,20 +1445,23 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
         rect(getDynamicScoreLeftX(), 0, getDynamicScoreRightX() - getDynamicScoreLeftX(), height);
         popStyle();
 
-        // 画面内に見える小節インデックスの範囲を計算
-        int minMeasure = (int) (tickPosition / measureTicks);
-        int maxMeasure = (int) ((tickPosition + timelineHeight / pixelPerTick) / measureTicks) + 1;
+        // 画面内に見える小節インデックスの範囲を計算（弱起対応）
+        int minMeasure = Math.max(0, getMeasureIndex(tickPosition, measureTicks));
+        long maxVisibleTick = tickPosition + (long) Math.ceil(timelineHeight / pixelPerTick);
+        int maxMeasure = getMeasureIndex(maxVisibleTick, measureTicks) + 1;
 
         // 各小節の五線譜と非表示機能の描画
         for (int m = minMeasure; m <= maxMeasure; m++) {
-            long T_start = (long) m * measureTicks;
+            long T_start = getMeasureStartTick(m, measureTicks);
+            long curMeasureTicks = getMeasureTicksLength(m, measureTicks);
+            float curMeasureHeight = curMeasureTicks * pixelPerTick;
             float yEnd = timelineHeight - (float) (T_start - tickPosition) * pixelPerTick;
-            float yStart = yEnd - measureHeight;
+            float yStart = yEnd - curMeasureHeight;
 
             if (yEnd < 0 || yStart > height) continue;
 
             // 五線譜を左側に描画
-            drawMidiMeasureScoreAtY(m, T_start, yEnd, measureHeight);
+            drawMidiMeasureScoreAtY(m, T_start, yEnd, curMeasureHeight);
 
             // 小節区切り線（楽譜・カラーバー共通の1小節の区切り横線。鍵盤表示領域には重ねない）
             pushStyle();
@@ -1635,7 +1479,7 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
                 pushStyle();
                 noStroke();
                 fill(255, 140, 0, 12);// オレンジ
-                rect(getDynamicScoreLeftX(), yStart, getDynamicScoreRightX() - getDynamicScoreLeftX(), measureHeight);
+                rect(getDynamicScoreLeftX(), yStart, getDynamicScoreRightX() - getDynamicScoreLeftX(), curMeasureHeight);
 
                 // 楽譜の右端のグレーのカラーバー
                 for (jp.kthrlab.pianoroll.Channel channel : dataModelMultiChannel.getChannels()) {
@@ -1643,10 +1487,10 @@ public class ImageNotePianoRoll extends HorizontalPAppletCmxPianoRoll {
                     if (part == null || part.getNoteOnlyList() == null) continue;
 
                     for (var note : part.getNoteOnlyList()) {
-                        if (note.onset() >= T_start && note.onset() < T_start + measureTicks) {
+                        if (note.onset() >= T_start && note.onset() < T_start + curMeasureTicks) {
                             double relOnset = note.onset() - T_start;
                             float noteH = (float) ((note.offset() - note.onset()) * pixelPerTick);
-                            float noteY = yEnd - (float) (relOnset / measureTicks) * measureHeight - noteH;
+                            float noteY = yEnd - (float) (relOnset / curMeasureTicks) * curMeasureHeight - noteH;
 
                             float ry = noteY + 1.0f;
                             float rh = noteH - 2.0f;

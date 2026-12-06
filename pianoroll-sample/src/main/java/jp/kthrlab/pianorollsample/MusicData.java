@@ -3,6 +3,12 @@ package jp.kthrlab.pianorollsample;
 import jp.crestmuse.cmx.filewrappers.SCC;
 import jp.crestmuse.cmx.processing.CMXController;
 
+import javax.sound.midi.MetaMessage;
+import javax.sound.midi.MidiEvent;
+import javax.sound.midi.MidiMessage;
+import javax.sound.midi.Sequence;
+import javax.sound.midi.ShortMessage;
+import javax.sound.midi.Track;
 import javax.xml.transform.TransformerException;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -64,10 +70,12 @@ public class MusicData implements IMusicData {
         } catch (TransformerException e) {
             throw new RuntimeException(e);
         }
+        this.silentSequence = buildSilentSequence(this.scc);
     }
 
     private SCC scc;
     private SCC sccAudible;
+    private final Sequence silentSequence;
 
     // multi-channel
     private Set<AbstractMap.SimpleEntry<Integer, List<Integer>>> channelCurveSet = Collections.synchronizedSet(new CopyOnWriteArraySet<>());
@@ -188,6 +196,47 @@ public class MusicData implements IMusicData {
     @Override
     public SCC getSccAudible() {
         return sccAudible;
+    }
+
+    @Override
+    public Sequence getSilentSequence() {
+        return silentSequence;
+    }
+
+    /**
+     * 演奏ターン中の CMX タイムライン進行用として、テンポ・拍子・曲長（MetaMessage）のみを保持し
+     * 発音イベント（NoteOn等）を含まない消音 Sequence を生成する。
+     */
+    private static Sequence buildSilentSequence(SCC scc) {
+        if (scc == null) {
+            return null;
+        }
+        try {
+            Sequence orig = scc.toDataSet().getMIDISequence();
+            Sequence silent = new Sequence(orig.getDivisionType(), orig.getResolution());
+            Track[] origTracks = orig.getTracks();
+            for (int t = 0; t < origTracks.length; t++) {
+                Track src = origTracks[t];
+                Track dst = silent.createTrack();
+                for (int i = 0; i < src.size(); i++) {
+                    MidiEvent ev = src.get(i);
+                    MidiMessage msg = ev.getMessage();
+                    if (msg instanceof MetaMessage) {
+                        dst.add(new MidiEvent((MidiMessage) msg.clone(), ev.getTick()));
+                    }
+                }
+                if (t == 0) {
+                    for (int ch = 0; ch < 16; ch++) {
+                        dst.add(new MidiEvent(new ShortMessage(ShortMessage.CONTROL_CHANGE, ch, 7, 0), 0));
+                        dst.add(new MidiEvent(new ShortMessage(ShortMessage.CONTROL_CHANGE, ch, 120, 0), 0));
+                        dst.add(new MidiEvent(new ShortMessage(ShortMessage.CONTROL_CHANGE, ch, 123, 0), 0));
+                    }
+                }
+            }
+            return silent;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     @Override

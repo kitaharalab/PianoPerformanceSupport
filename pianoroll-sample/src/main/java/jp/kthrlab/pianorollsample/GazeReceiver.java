@@ -70,6 +70,9 @@ public class GazeReceiver {
     private volatile String subjectId = "default";
     private volatile String condition = "default";
     private volatile String phase = "default";
+    private volatile String songName = "";
+    private volatile boolean colorbarHideEnabled = false;
+    private volatile double colorbarHideRate = 0.0;
     private File logDirectory = new File("logs");
 
     // FRAME ログ記録時の MIDI 列プレースホルダー (デフォルトは空文字)
@@ -126,7 +129,7 @@ public class GazeReceiver {
      */
     public synchronized void start(boolean autoStartPython, boolean useMock) {
         if (this.running) {
-            System.out.println("[GazeReceiver] 既に起動しています。");
+            //System.out.println("[GazeReceiver] 既に起動しています。");
             return;
         }
 
@@ -146,8 +149,8 @@ public class GazeReceiver {
         // 4. シャットダウンフックの登録
         registerShutdownHook();
 
-        System.out.println("[GazeReceiver] 開始完了 (Port: " + port +
-                ", Subject: " + subjectId + ", Condition: " + condition + ")");
+        //System.out.println("[GazeReceiver] 開始完了 (Port: " + port +
+        //        ", Subject: " + subjectId + ", Condition: " + condition + ")");
     }
 
     /**
@@ -199,10 +202,10 @@ public class GazeReceiver {
                     csvWriter.flush();
                     csvWriter.close();
                     if (currentCsvFile != null) {
-                        System.out.println("[GazeReceiver] CSVログ保存完了: " + currentCsvFile.getAbsolutePath());
+                        //System.out.println("[GazeReceiver] CSVログ保存完了: " + currentCsvFile.getAbsolutePath());
                     }
                 } catch (IOException e) {
-                    System.err.println("[GazeReceiver] CSVクローズ中にエラー: " + e.getMessage());
+                    //System.err.println("[GazeReceiver] CSVクローズ中にエラー: " + e.getMessage());
                 } finally {
                     csvWriter = null;
                 }
@@ -219,7 +222,7 @@ public class GazeReceiver {
             shutdownHook = null;
         }
 
-        System.out.println("[GazeReceiver] 停止完了");
+        //System.out.println("[GazeReceiver] 停止完了");
     }
 
     // ==========================================
@@ -319,6 +322,46 @@ public class GazeReceiver {
         this.condition = (condition != null) ? condition : "default";
     }
 
+    public String getSongName() {
+        return songName;
+    }
+
+    public void setSongName(String songName) {
+        this.songName = (songName != null) ? songName : "";
+    }
+
+    public boolean isColorbarHideEnabled() {
+        return colorbarHideEnabled;
+    }
+
+    public void setColorbarHideEnabled(boolean colorbarHideEnabled) {
+        this.colorbarHideEnabled = colorbarHideEnabled;
+        if (!colorbarHideEnabled) {
+            this.colorbarHideRate = 0.0;
+        }
+    }
+
+    public double getColorbarHideRate() {
+        return colorbarHideEnabled ? colorbarHideRate : 0.0;
+    }
+
+    public void setColorbarHideRate(double colorbarHideRate) {
+        if (!this.colorbarHideEnabled || Double.isNaN(colorbarHideRate)) {
+            this.colorbarHideRate = 0.0;
+        } else {
+            this.colorbarHideRate = Math.max(0.0, Math.min(1.0, colorbarHideRate));
+        }
+    }
+
+    public void setColorbarHideState(boolean enabled, double rate) {
+        this.colorbarHideEnabled = enabled;
+        if (!enabled || Double.isNaN(rate)) {
+            this.colorbarHideRate = 0.0;
+        } else {
+            this.colorbarHideRate = Math.max(0.0, Math.min(1.0, rate));
+        }
+    }
+
     public File getLogDirectory() {
         return logDirectory;
     }
@@ -360,7 +403,7 @@ public class GazeReceiver {
         if (!logDir.exists()) {
             boolean created = logDir.mkdirs();
             if (!created && !logDir.exists()) {
-                System.err.println("[GazeReceiver] ログディレクトリの作成に失敗しました: " + logDir.getAbsolutePath());
+                //System.err.println("[GazeReceiver] ログディレクトリの作成に失敗しました: " + logDir.getAbsolutePath());
             }
         }
 
@@ -373,12 +416,12 @@ public class GazeReceiver {
                 csvWriter = new BufferedWriter(
                         new OutputStreamWriter(new FileOutputStream(currentCsvFile, false), StandardCharsets.UTF_8));
                 // ヘッダー行の書き込み
-                csvWriter.write("timestamp_ms,subject_id,condition,phase,event_type,gaze_norm_x,gaze_norm_y,gaze_valid,midi_note,midi_velocity");
+                csvWriter.write("timestamp_ms,subject_id,condition,phase,event_type,gaze_norm_x,gaze_norm_y,gaze_valid,midi_note,midi_velocity,song_name,colorbar_hide_enabled,colorbar_hide_rate");
                 csvWriter.newLine();
                 csvWriter.flush();
-                System.out.println("[GazeReceiver] ログファイルを作成しました: " + currentCsvFile.getAbsolutePath());
+                //System.out.println("[GazeReceiver] ログファイルを作成しました: " + currentCsvFile.getAbsolutePath());
             } catch (IOException e) {
-                System.err.println("[GazeReceiver] CSVファイル初期化エラー: " + e.getMessage());
+                //System.err.println("[GazeReceiver] CSVファイル初期化エラー: " + e.getMessage());
             }
         }
     }
@@ -390,18 +433,23 @@ public class GazeReceiver {
 
         long now = System.currentTimeMillis();
         String safeEventType = (eventType != null) ? eventType : "";
+        boolean hideEnabled = this.colorbarHideEnabled;
+        double hideRate = hideEnabled ? this.colorbarHideRate : 0.0;
 
-        String line = String.format(Locale.US, "%d,%s,%s,%s,%s,%.4f,%.4f,%d,%s,%s",
+        String line = String.format(Locale.US, "%d,%s,%s,%s,%s,%.4f,%.4f,%d,%s,%s,%s,%d,%.2f",
                 now,
-                subjectId,
-                condition,
-                phase,
-                safeEventType,
+                escapeCsv(subjectId),
+                escapeCsv(condition),
+                escapeCsv(phase),
+                escapeCsv(safeEventType),
                 x,
                 y,
                 valid,
-                (noteStr != null ? noteStr : ""),
-                (velStr != null ? velStr : "")
+                escapeCsv(noteStr != null ? noteStr : ""),
+                escapeCsv(velStr != null ? velStr : ""),
+                escapeCsv(songName),
+                hideEnabled ? 1 : 0,
+                hideRate
         );
 
         synchronized (writeLock) {
@@ -410,10 +458,20 @@ public class GazeReceiver {
                     csvWriter.write(line);
                     csvWriter.newLine();
                 } catch (IOException e) {
-                    System.err.println("[GazeReceiver] CSV行書き込みエラー: " + e.getMessage());
+                    //System.err.println("[GazeReceiver] CSV行書き込みエラー: " + e.getMessage());
                 }
             }
         }
+    }
+
+    private static String escapeCsv(String value) {
+        if (value == null) {
+            return "";
+        }
+        if (value.indexOf(',') >= 0 || value.indexOf('"') >= 0 || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
+            return "\"" + value.replace("\"", "\"\"") + "\"";
+        }
+        return value;
     }
 
     // ==========================================
@@ -428,9 +486,9 @@ public class GazeReceiver {
             udpThread = new Thread(this::receiveLoop, "GazeReceiver-UDP");
             udpThread.setDaemon(true);
             udpThread.start();
-            System.out.println("[GazeReceiver] UDP受信スレッドを開始しました (Port: " + port + ")");
+            //System.out.println("[GazeReceiver] UDP受信スレッドを開始しました (Port: " + port + ")");
         } catch (SocketException e) {
-            System.err.println("[GazeReceiver] UDPソケットのオープンに失敗しました (Port: " + port + "): " + e.getMessage());
+            //System.err.println("[GazeReceiver] UDPソケットのオープンに失敗しました (Port: " + port + "): " + e.getMessage());
         }
     }
 
@@ -450,7 +508,7 @@ public class GazeReceiver {
                 break;
             } catch (Exception e) {
                 if (running) {
-                    System.err.println("[GazeReceiver] UDP受信処理エラー: " + e.getMessage());
+                    //System.err.println("[GazeReceiver] UDP受信処理エラー: " + e.getMessage());
                 }
             }
         }
@@ -482,13 +540,14 @@ public class GazeReceiver {
     private void startPythonProcess(boolean useMock) {
         File scriptFile = findPythonScript();
         if (scriptFile == null || !scriptFile.exists()) {
-            System.err.println("[GazeReceiver] 警告: " + DEFAULT_PYTHON_SCRIPT + " が見つかりませんでした。Pythonプロセスの自動起動をスキップします。");
+            //System.err.println("[GazeReceiver] 警告: " + DEFAULT_PYTHON_SCRIPT + " が見つかりませんでした。Pythonプロセスの自動起動をスキップします。");
             return;
         }
 
         String modeArg = useMock ? "--mock" : "--tobii";
-        ProcessBuilder pb = new ProcessBuilder("python", scriptFile.getAbsolutePath(), modeArg);
+        ProcessBuilder pb = new ProcessBuilder("python", "-u", scriptFile.getAbsolutePath(), modeArg);
         pb.directory(scriptFile.getParentFile());
+        pb.environment().put("PYTHONUNBUFFERED", "1");
         pb.redirectErrorStream(true);
 
         try {
@@ -496,28 +555,42 @@ public class GazeReceiver {
         } catch (IOException e) {
             // Windows 環境で 'python' ではなく 'py' が必要な場合のフォールバック
             try {
-                ProcessBuilder fallbackPb = new ProcessBuilder("py", scriptFile.getAbsolutePath(), modeArg);
+                ProcessBuilder fallbackPb = new ProcessBuilder("py", "-u", scriptFile.getAbsolutePath(), modeArg);
                 fallbackPb.directory(scriptFile.getParentFile());
+                fallbackPb.environment().put("PYTHONUNBUFFERED", "1");
                 fallbackPb.redirectErrorStream(true);
                 pythonProcess = fallbackPb.start();
             } catch (IOException ex) {
-                System.err.println("[GazeReceiver] Python プロセスの起動に失敗しました: " + ex.getMessage());
+                //System.err.println("[GazeReceiver] Python プロセスの起動に失敗しました: " + ex.getMessage());
                 return;
             }
         }
 
-        System.out.println("[GazeReceiver] Python プロセスを起動しました: " + scriptFile.getName() + " " + modeArg);
+        //System.out.println("[GazeReceiver] Python プロセスを起動しました: " + scriptFile.getName() + " " + modeArg);
 
-        // 標準出力を非同期で読み捨ててバッファ詰まりを防止
+        // Python プロセスの出力を非同期で読み取り、コンソールに表示
         pythonOutputThread = new Thread(() -> {
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(pythonProcess.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
-                    // デバッグ用: 必要に応じて出力を確認
-                    // System.out.println("[gaze_sender] " + line);
+                    String lower = line.toLowerCase(Locale.ROOT);
+                    if (lower.contains("error") || lower.contains("exception") || lower.contains("traceback")
+                            || line.contains("エラー") || line.contains("失敗") || line.contains("[!]")) {
+                        //System.err.println("[gaze_sender] " + line);
+                    } else {
+                        //System.out.println("[gaze_sender] " + line);
+                    }
                 }
             } catch (IOException ignored) {
+            }
+
+            try {
+                int exitCode = pythonProcess.waitFor();
+                if (exitCode != 0) {
+                    //System.err.println("[GazeReceiver] Python プロセスが終了コード " + exitCode + " で終了しました。");
+                }
+            } catch (InterruptedException ignored) {
             }
         }, "GazeReceiver-PythonOutput");
         pythonOutputThread.setDaemon(true);
@@ -526,7 +599,7 @@ public class GazeReceiver {
 
     private void stopPythonProcess() {
         if (pythonProcess != null && pythonProcess.isAlive()) {
-            System.out.println("[GazeReceiver] Python プロセスを終了中...");
+            //System.out.println("[GazeReceiver] Python プロセスを終了中...");
             pythonProcess.destroy();
             try {
                 if (!pythonProcess.waitFor(2, TimeUnit.SECONDS)) {

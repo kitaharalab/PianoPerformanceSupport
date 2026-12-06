@@ -1,6 +1,7 @@
 package jp.kthrlab.pianorollsample;
 
 import java.awt.Color;
+import java.io.PrintStream;
 import java.util.ArrayList; //<>//
 import java.util.Arrays;
 import java.util.List;
@@ -22,9 +23,9 @@ import processing.core.PImage;
 
 public class MyApp extends ImageNotePianoRoll {
     // ================= 視線計測・実験設定 =================
-    private String experimentSubjectId = "Sub01";           // 被験者ID (例: "Sub01")
-    private String experimentCondition = "PROPOSED";        // 実験条件 ("COMPARISON" または "PROPOSED")
-    private static final boolean USE_MOCK_GAZE = true;      // true: マウスモック, false: Tobii実機
+    private String experimentSubjectId = "Sub00";           // 被験者ID (例: "Sub01")
+    private String experimentCondition = "COMPARISON";      // 実験条件 ("COMPARISON" または "PROPOSED")
+    private static final boolean USE_MOCK_GAZE = false;      // true: マウスモック, false: Tobii実機
     private static final boolean SHOW_GAZE_DEBUG = false;   // true: draw() で視線座標に半透明の円を描画
     private GazeReceiver gazeReceiver;
     // ====================================================
@@ -44,13 +45,14 @@ public class MyApp extends ImageNotePianoRoll {
     double currentHideRate = 0.0; // 現在の非表示率
     boolean loopJustReset = false; // 先頭に戻った瞬間フラグ
 
-    int subjectId = 100; // 被験者番号を指定
+    int subjectId = 101; // 被験者番号を指定
     int takeCount = 0; // 保存番号の始まり（連番）
 
     // String rhythmState = "NONE";
     double rhythmDiff = 0.0;
-    int currentMode = 0; // 0: Learning Mode, 1: Rhythm Mode
+    int currentMode = 0; // 0: Comparison, 1: Proposed
     boolean rhythmMode = false;
+    boolean proposedMode = false;
     boolean twoMeasureRepeatMode = true; // 2小節交代モード（全モード共通）
     boolean isDemoTurn = true;           // true: お手本ターン, false: 演奏ターン
     int currentBlockIndex = 0;          // 現在の2小節ブロック番号
@@ -65,11 +67,18 @@ public class MyApp extends ImageNotePianoRoll {
     private float handTabY = 22;
     private float handTabH = 26;
 
-    // モードタブの配置座標情報 (クリック判定用: Learning, Rhythm)
+    // モードタブの配置座標情報 (クリック判定用: Comparison, Proposed)
     private float[] tabX = new float[2];
     private float[] tabW = new float[2];
     private float tabY = 22;
     private float tabH = 26;
+
+    // 一時中断 / 再開ボタンの配置座標情報 (クリック判定用)
+    private boolean isPaused = true; // システム起動時は一時中断（待機）状態とし、勝手にお手本が始まらないようにする
+    private float pauseTabX;
+    private float pauseTabW;
+    private float pauseTabY = 22;
+    private float pauseTabH = 26;
 
     private Transmitter midiTransmitter;
 
@@ -93,11 +102,14 @@ public class MyApp extends ImageNotePianoRoll {
 
     @Override
     public void setup() {
+        installConsoleOutputFilter();
         super.setup();
 
         // 視線受信・ログ記録の開始
+        currentSongConfig = RIGHT_SONGS.get(0);
         gazeReceiver = new GazeReceiver(experimentSubjectId, experimentCondition);
         gazeReceiver.setPhase("PRACTICE");
+        syncGazeLogState();
         gazeReceiver.start(true, USE_MOCK_GAZE);
 
         cmx.showMidiInChooser(this);
@@ -129,7 +141,32 @@ public class MyApp extends ImageNotePianoRoll {
 
     @Override
     protected boolean isMaskEnabled() {
-        return true;
+        return rhythmMode;
+    }
+
+    /**
+     * Proposedモードかつカラーバー非表示機能が有効な場合のみ true を返す。
+     */
+    private boolean isColorbarHideFeatureEnabled() {
+        return "PROPOSED".equalsIgnoreCase(experimentCondition) && isMaskEnabled();
+    }
+
+    /**
+     * 現在の実験条件・曲名・カラーバー非表示設定を GazeReceiver に同期する。
+     */
+    private void syncGazeLogState() {
+        if (gazeReceiver == null) {
+            return;
+        }
+        String songName = (currentSongConfig != null && currentSongConfig.name != null)
+                ? currentSongConfig.name
+                : "";
+        boolean hideEnabled = isColorbarHideFeatureEnabled();
+        double hideRate = hideEnabled ? currentHideRate : 0.0;
+
+        gazeReceiver.setCondition(experimentCondition);
+        gazeReceiver.setSongName(songName);
+        gazeReceiver.setColorbarHideState(hideEnabled, hideRate);
     }
 
     @Override
@@ -138,107 +175,114 @@ public class MyApp extends ImageNotePianoRoll {
 
         // 毎フレーム視線ログを記録
         if (gazeReceiver != null) {
+            syncGazeLogState();
             gazeReceiver.logFrame();
         }
 
         long tickPosition = cmx.getTickPosition();
 
-        // Learning Mode & Rhythm Mode 共通: 2小節交代（お手本→演奏）＆周回ごとの目隠し暗記学習
+        // Comparison & Proposed 共通: 2小節交代（お手本→演奏）＆周回ごとの目隠し暗記学習
         PianoRollDataModelMultiChannel dataModelMultiChannel = (PianoRollDataModelMultiChannel) dataModel;
         if (dataModelMultiChannel != null) {
             int division = dataModelMultiChannel.getScc().getDivision();
             int beatNum = dataModelMultiChannel.getBeatNum();
-            int measureTicks = beatNum * division;
-            int twoMeasureTicks = measureTicks * 2;
+            long measureTicks = (long) beatNum * division;
+            long pickup = getPickupTicks();
 
             int totalMeasures = getTotalMeasures();
-            int totalBlocks = (int) Math.ceil((double) totalMeasures / 2.0);
-            if (totalBlocks <= 0) totalBlocks = 1;
+            int totalBlocks = ScoreNotationHelper.getTotalDemoBlocks(totalMeasures, pickup);
 
-            // 曲末尾に達した際の2周目への安全リセット
-            if (cmx.getMicrosecondPosition() >= cmx.getMicrosecondLength() && cmx.getMicrosecondLength() > 0) {
-                currentBlockIndex = 0;
-                isDemoTurn = true;
-                prepareDemoTurn(0, twoMeasureTicks);
-                performanceData.setNotesToPlayForRange(0, twoMeasureTicks);
-                if (rhythmJudge != null) {
-                    rhythmJudge.reset();
-                }
-                cmx.setTickPosition(0);
-                lastTickPosition = 0;
-                tickPosition = 0;
-
-                // 周回更新：小節の目隠し（暗記用マスク）を増加（Learning & Rhythm Mode）
-                if (isMaskEnabled()) {
-                    loopCount++;
-                    currentHideRate = Math.min(1.0, loopCount * hideStep);
-                    updateHighlightByRate(currentHideRate);
-                }
-            }
-
-            if (currentBlockIndex >= totalBlocks) {
-                currentBlockIndex = 0;
-            }
-
-            long blockStartTick = (long) currentBlockIndex * twoMeasureTicks;
-            long blockEndTick = blockStartTick + twoMeasureTicks;
-
-            if (isDemoTurn) {
-                //  お手本ターン (2小節)  有音でお手本を自動再生
-                if (!cmx.isNowPlaying()) {
-                    cmx.playMusic();
-                }
-
-                // 次のブロックの1音目(blockEndTick)のonsetに届く前に、15 Tick手前の安全タイミングで先回り停止
-                long safeStopTick = Math.max(blockStartTick, blockEndTick - 15);
-
-                if (tickPosition >= safeStopTick) {
+            if (isPaused) {
+                // 一時中断中: CMXが動いていれば停止・消音を維持
+                if (cmx.isNowPlaying()) {
                     stopMusic();
                     silenceAllChannels();
-                    performanceData.setNotesToPlayForRange(blockStartTick, blockEndTick);
-                    if (rhythmJudge != null) {
-                        rhythmJudge.resetForTick(blockStartTick);
-                    }
-                    cmx.setTickPosition(blockStartTick);
-                    lastTickPosition = blockStartTick;
-                    isDemoTurn = false; // 演奏ターンへ移行
                 }
             } else {
-                //  演奏ターン (2小節)  CMXは消音、未演奏ノートがあれば停止して打鍵待ち
-                LongStream.rangeClosed(lastTickPosition, tickPosition).forEach(tick -> {
-                    if (performanceData.hasNotesToPlay(tick)) {
-                        stopMusic(); // 未演奏ノートがあれば停止して打鍵待ち
-                    } else {
-                        startMusic();
+                // 曲末尾に達した際の2周目への安全リセット
+                if (cmx.getMicrosecondPosition() >= cmx.getMicrosecondLength() && cmx.getMicrosecondLength() > 0) {
+                    currentBlockIndex = 0;
+                    isDemoTurn = true;
+                    prepareInitialDemoBlock();
+                    if (rhythmJudge != null) {
+                        rhythmJudge.reset();
                     }
-                });
+                    cmx.setTickPosition(0);
+                    lastTickPosition = 0;
+                    tickPosition = 0;
 
-                if (tickPosition >= blockEndTick && tickPosition >= blockStartTick) {
-                    stopMusic();
-                    silenceAllChannels();
-                    currentBlockIndex++;
+                    // 周回更新：小節の目隠し（暗記用マスク）を増加（Comparison & Proposed）
+                    if (isMaskEnabled()) {
+                        loopCount++;
+                        currentHideRate = Math.min(1.0, loopCount * hideStep);
+                        updateHighlightByRate(currentHideRate);
+                    }
+                }
 
-                    if (currentBlockIndex >= totalBlocks) {
-                        currentBlockIndex = 0;
-                        // 1周（全ブロック）完了！周回ごとの目隠し（暗記用マスク）を更新（Learning & Rhythm Mode）
-                        if (isMaskEnabled()) {
-                            loopCount++;
-                            currentHideRate = Math.min(1.0, loopCount * hideStep);
-                            updateHighlightByRate(currentHideRate);
+                if (currentBlockIndex >= totalBlocks) {
+                    currentBlockIndex = 0;
+                }
+
+                long blockStartTick = ScoreNotationHelper.getDemoBlockStartTick(currentBlockIndex, measureTicks, pickup);
+                long blockEndTick = ScoreNotationHelper.getDemoBlockEndTick(currentBlockIndex, measureTicks, pickup);
+
+                if (isDemoTurn) {
+                    //  お手本ターン (2小節; 弱起ありの初回のみ3小節)  有音でお手本を自動再生
+                    if (!cmx.isNowPlaying()) {
+                        cmx.playMusic();
+                    }
+
+                    // 次のブロックの1音目(blockEndTick)のonsetに届く前に、15 Tick手前の安全タイミングで先回り停止
+                    long safeStopTick = Math.max(blockStartTick, blockEndTick - 15);
+
+                    if (tickPosition >= safeStopTick) {
+                        stopMusic();
+                        silenceAllChannels();
+                        performanceData.setNotesToPlayForRange(blockStartTick, blockEndTick);
+                        if (rhythmJudge != null) {
+                            rhythmJudge.resetForTick(blockStartTick);
                         }
+                        cmx.setTickPosition(blockStartTick);
+                        lastTickPosition = blockStartTick;
+                        isDemoTurn = false; // 演奏ターンへ移行
                     }
+                } else {
+                    //  演奏ターン (2小節; 弱起ありの初回のみ3小節)  CMXは消音、未演奏ノートがあれば停止して打鍵待ち
+                    LongStream.rangeClosed(lastTickPosition, tickPosition).forEach(tick -> {
+                        if (performanceData.hasNotesToPlay(tick)) {
+                            stopMusic(); // 未演奏ノートがあれば停止して打鍵待ち
+                        } else {
+                            startMusic();
+                        }
+                    });
 
-                    long nextBlockStartTick = (long) currentBlockIndex * twoMeasureTicks;
-                    long nextBlockEndTick = nextBlockStartTick + twoMeasureTicks;
+                    if (tickPosition >= blockEndTick && tickPosition >= blockStartTick) {
+                        stopMusic();
+                        silenceAllChannels();
+                        currentBlockIndex++;
 
-                    // 次のお手本ターンへ移行：この2小節のみ有音化＆末尾で音量0カットしたSCCを準備
-                    prepareDemoTurn(nextBlockStartTick, nextBlockEndTick);
-                    performanceData.setNotesToPlayForRange(nextBlockStartTick, nextBlockEndTick);
-                    // 1音目の発音抜けを完全防止するため、シーク位置を音符onsetの5 Tick手前にセット
-                    long demoSeekTick = Math.max(0, nextBlockStartTick - (nextBlockStartTick > 0 ? 5 : 0));
-                    cmx.setTickPosition(demoSeekTick);
-                    lastTickPosition = nextBlockStartTick;
-                    isDemoTurn = true; // 次のブロックのお手本ターンへ移行
+                        if (currentBlockIndex >= totalBlocks) {
+                            currentBlockIndex = 0;
+                            // 1周（全ブロック）完了！周回ごとの目隠し（暗記用マスク）を更新（Comparison & Proposed）
+                            if (isMaskEnabled()) {
+                                loopCount++;
+                                currentHideRate = Math.min(1.0, loopCount * hideStep);
+                                updateHighlightByRate(currentHideRate);
+                            }
+                        }
+
+                        long nextBlockStartTick = ScoreNotationHelper.getDemoBlockStartTick(currentBlockIndex, measureTicks, pickup);
+                        long nextBlockEndTick = ScoreNotationHelper.getDemoBlockEndTick(currentBlockIndex, measureTicks, pickup);
+
+                        // 次のお手本ターンへ移行：このブロックのみ有音化＆末尾で音量0カットしたSCCを準備
+                        prepareDemoTurn(nextBlockStartTick, nextBlockEndTick);
+                        performanceData.setNotesToPlayForRange(nextBlockStartTick, nextBlockEndTick);
+                        // 1音目の発音抜けを完全防止するため、シーク位置を音符onsetの5 Tick手前にセット
+                        long demoSeekTick = Math.max(0, nextBlockStartTick - (nextBlockStartTick > 0 ? 5 : 0));
+                        cmx.setTickPosition(demoSeekTick);
+                        lastTickPosition = nextBlockStartTick;
+                        isDemoTurn = true; // 次のブロックのお手本ターンへ移行
+                    }
                 }
             }
         }
@@ -304,7 +348,7 @@ public class MyApp extends ImageNotePianoRoll {
         if (loopJustReset) {
             loopJustReset = false;
 
-            if (!rhythmMode) {
+            if (!rhythmMode && isMaskEnabled()) {
                 loopCount++;
                 currentHideRate = Math.min(1.0, loopCount * hideStep);
                 updateHighlightByRate(currentHideRate);
@@ -313,6 +357,9 @@ public class MyApp extends ImageNotePianoRoll {
 
         // インタラクティブなモード切替タブバーの描画
         drawModeTabs();
+
+        // 一時中断中のオーバーレイ案内表示
+        drawPausedOverlay();
 
         // 視線デバッグ描画 (SHOW_GAZE_DEBUG が true の時のみ)
         if (SHOW_GAZE_DEBUG && gazeReceiver != null) {
@@ -336,6 +383,38 @@ public class MyApp extends ImageNotePianoRoll {
         popStyle();
     }
 
+    private void drawPausedOverlay() {
+        if (!isPaused) return;
+
+        pushStyle();
+        float bannerW = 440;
+        float bannerH = 54;
+        float bannerX = (width - bannerW) / 2f;
+        float bannerY = 65;
+
+        // 半透明ダーク背景
+        fill(14, 18, 26, 225);
+        stroke(255, 180, 50, 220);
+        strokeWeight(1.8f);
+        rect(bannerX, bannerY, bannerW, bannerH, 6);
+
+        // テキスト
+        textAlign(CENTER, CENTER);
+        noStroke();
+        fill(255, 200, 70);
+        textSize(15);
+        boolean isBeginning = (cmx.getTickPosition() == 0 && currentBlockIndex == 0);
+        String mainText = isBeginning
+                ? "STANDBY - Press SPACE to Start"
+                : "PAUSED - Press SPACE to Resume";
+        text(mainText, bannerX + bannerW / 2f, bannerY + 20);
+
+        fill(180, 195, 215, 220);
+        textSize(11.5f);
+        text("Click button or press [SPACE] to play", bannerX + bannerW / 2f, bannerY + 38);
+        popStyle();
+    }
+
     private void drawModeTabs() {
         pushStyle();
         textSize(11.5f);
@@ -344,15 +423,18 @@ public class MyApp extends ImageNotePianoRoll {
         String[] handLabels = new String[]{"Right Hand", "Left Hand"};
         String[] tabLabels = new String[2];
         if (currentMode == 0) {
-            tabLabels[0] = isDemoTurn ? "Learning (DEMO)" : "Learning (PLAY)";
+            tabLabels[0] = isPaused ? "Comparison (PAUSED)" : (isDemoTurn ? "Comparison (DEMO)" : "Comparison (PLAY)");
         } else {
-            tabLabels[0] = "Learning Mode";
+            tabLabels[0] = "Comparison";
         }
         if (currentMode == 1) {
-            tabLabels[1] = isDemoTurn ? "Rhythm (DEMO)" : "Rhythm (PLAY)";
+            tabLabels[1] = isPaused ? "Proposed (PAUSED)" : (isDemoTurn ? "Proposed (DEMO)" : "Proposed (PLAY)");
         } else {
-            tabLabels[1] = "Rhythm Mode";
+            tabLabels[1] = "Proposed";
         }
+
+        boolean isBeginning = (cmx.getTickPosition() == 0 && currentBlockIndex == 0);
+        String pauseLabel = isPaused ? (isBeginning ? "Start (Space)" : "Resume (Space)") : "Pause (Space)";
 
         float paddingX = 10;
         float spacing = 8;
@@ -364,12 +446,13 @@ public class MyApp extends ImageNotePianoRoll {
         for (int i = 0; i < 2; i++) {
             tabW[i] = textWidth(tabLabels[i]) + paddingX * 2;
         }
+        pauseTabW = textWidth(pauseLabel) + paddingX * 2;
 
-        // 画面右上から左に向かって配置: [Right Hand] [Left Hand] | [Learning] [Rhythm]
+        // 画面右上から左に向かって配置: [Pause/Resume] | [Right Hand] [Left Hand] | [Comparison] [Proposed]
         float rightMargin = 20;
         float currentX = width - rightMargin;
 
-        // Mode タブ (右側グループ: 1(Rhythm), 0(Learning))
+        // Mode タブ (右側グループ: 1(Proposed), 0(Comparison))
         for (int i = 1; i >= 0; i--) {
             currentX -= tabW[i];
             tabX[i] = currentX;
@@ -379,18 +462,63 @@ public class MyApp extends ImageNotePianoRoll {
         // グループ間の間隔
         currentX -= (groupGap - spacing);
 
-        // Hand タブ (左側グループ: 1(Left), 0(Right))
+        // Hand タブ (中央グループ: 1(Left), 0(Right))
         for (int i = 1; i >= 0; i--) {
             currentX -= handTabW[i];
             handTabX[i] = currentX;
             currentX -= spacing;
         }
 
+        // グループ間の間隔
+        currentX -= (groupGap - spacing);
+
+        // Pause/Resume ボタン (左側グループ)
+        currentX -= pauseTabW;
+        pauseTabX = currentX;
+
         // HandグループとModeグループの間の縦セパレーター線
         float dividerX = handTabX[1] + handTabW[1] + groupGap / 2f;
         stroke(60, 75, 100, 150);
         strokeWeight(1.2f);
         line(dividerX, tabY + 4, dividerX, tabY + tabH - 4);
+
+        // PauseボタンとHandグループの間の縦セパレーター線
+        float pauseDividerX = pauseTabX + pauseTabW + groupGap / 2f;
+        line(pauseDividerX, tabY + 4, pauseDividerX, tabY + tabH - 4);
+
+        // === Pause / Resume ボタンの描画 ===
+        {
+            boolean isHover = mouseX >= pauseTabX && mouseX <= pauseTabX + pauseTabW &&
+                              mouseY >= pauseTabY && mouseY <= pauseTabY + pauseTabH;
+
+            int strokeR, strokeG, strokeB;
+            int textR, textG, textB;
+
+            if (isPaused) {
+                // 一時中断中: ネオンゴールド / オレンジで目立たせる（開始を促す）
+                strokeR = 255; strokeG = 180; strokeB = 50;
+                textR = 255; textG = 200; textB = 80;
+            } else {
+                // 実行中: クールシアン / ブルー
+                strokeR = 60; strokeG = 190; strokeB = 220;
+                textR = 120; textG = 210; textB = 240;
+            }
+
+            fill(14, 18, 26, isPaused ? 245 : (isHover ? 210 : 170));
+            stroke(strokeR, strokeG, strokeB, isPaused ? 255 : (isHover ? 200 : 130));
+            strokeWeight(isPaused ? 1.8f : (isHover ? 1.4f : 1.0f));
+            rect(pauseTabX, pauseTabY, pauseTabW, pauseTabH, 4);
+
+            if (isPaused) {
+                noStroke();
+                fill(strokeR, strokeG, strokeB, 240);
+                rect(pauseTabX + 3, pauseTabY + pauseTabH - 2.5f, pauseTabW - 6, 2.5f, 1);
+            }
+
+            noStroke();
+            fill(textR, textG, textB);
+            text(pauseLabel, pauseTabX + pauseTabW / 2f, pauseTabY + pauseTabH / 2f - (isPaused ? 1.5f : 1f));
+        }
 
         // === Hand タブの描画 ===
         for (int i = 0; i < 2; i++) {
@@ -448,7 +576,7 @@ public class MyApp extends ImageNotePianoRoll {
                     strokeR = 255; strokeG = 180; strokeB = 50; // ネオンオレンジ（お手本）
                     textR = 255; textG = 190; textB = 70;
                 } else {
-                    strokeR = 180; strokeG = 80; strokeB = 255; // ネオンパープル/バイオレット（Rhythm演奏）
+                    strokeR = 180; strokeG = 80; strokeB = 255; // ネオンパープル/バイオレット（Proposed演奏）
                     textR = 210; textG = 130; textB = 255;
                 }
             }
@@ -482,6 +610,14 @@ public class MyApp extends ImageNotePianoRoll {
     @Override
     public void mousePressed() {
         super.mousePressed();
+
+        // 一時中断 / 再開ボタンのクリック判定
+        if (mouseX >= pauseTabX && mouseX <= pauseTabX + pauseTabW &&
+            mouseY >= pauseTabY && mouseY <= pauseTabY + pauseTabH) {
+            togglePause();
+            return;
+        }
+
         // 手切り替えタブのクリック判定
         for (int i = 0; i < 2; i++) {
             if (mouseX >= handTabX[i] && mouseX <= handTabX[i] + handTabW[i] &&
@@ -491,7 +627,7 @@ public class MyApp extends ImageNotePianoRoll {
             }
         }
 
-        // モードタブのクリック判定 (0: Learning, 1: Rhythm)
+        // モードタブのクリック判定 (0: Comparison, 1: Proposed)
         for (int i = 0; i < 2; i++) {
             if (mouseX >= tabX[i] && mouseX <= tabX[i] + tabW[i] &&
                 mouseY >= tabY && mouseY <= tabY + tabH) {
@@ -541,7 +677,7 @@ public class MyApp extends ImageNotePianoRoll {
             if (part != null && part.getNoteOnlyList() != null) {
                 var notes = part.getNoteOnlyList();
                 for (int i = 0; i < notes.length; i++) {
-                    int noteMeasure = (int) (notes[i].onset() / measureTicks);
+                    int noteMeasure = getMeasureIndex(notes[i].onset(), measureTicks);
                     if (targetMeasures.contains(noteMeasure)) {
                         highlightCache.add(i);
                     }
@@ -550,6 +686,7 @@ public class MyApp extends ImageNotePianoRoll {
         }
 
         setHighlightIndexes(highlightCache);
+        syncGazeLogState();
     }
 
 
@@ -566,6 +703,7 @@ public class MyApp extends ImageNotePianoRoll {
 
             receiver = new ReceiverModule(musicData.getScc().toDataSet(), midiRecorder, performanceData);
             receiver.setGazeReceiver(gazeReceiver);
+            receiver.setApp(this);
 
             cmx.addSPModule(mi);
             cmx.addSPModule(receiver);
@@ -594,7 +732,7 @@ public class MyApp extends ImageNotePianoRoll {
         if (!cmx.isNowPlaying()) {
             cmx.playMusic();
         }
-        if (rhythmMode) {
+        if (rhythmMode || currentMode == 0) {
             flash = true;
             flashStartTime = millis();
         }
@@ -604,6 +742,36 @@ public class MyApp extends ImageNotePianoRoll {
         if (cmx.isNowPlaying()) {
             cmx.stopMusic();
         }
+    }
+
+    public boolean isPaused() {
+        return isPaused;
+    }
+
+    public void setPaused(boolean paused) {
+        if (this.isPaused == paused) return;
+        this.isPaused = paused;
+        if (isPaused) {
+            stopMusic();
+            silenceAllChannels();
+        } else {
+            if (isDemoTurn) {
+                if (!cmx.isNowPlaying()) {
+                    cmx.playMusic();
+                }
+            } else {
+                long tick = cmx.getTickPosition();
+                if (performanceData != null && !performanceData.hasNotesToPlay(tick)) {
+                    if (!cmx.isNowPlaying()) {
+                        cmx.playMusic();
+                    }
+                }
+            }
+        }
+    }
+
+    public void togglePause() {
+        setPaused(!isPaused);
     }
 
     private void setPartVolume(int volume) {
@@ -621,12 +789,19 @@ public class MyApp extends ImageNotePianoRoll {
     }
 
     public boolean shouldMuteMidiOutput() {
-        return false;
+        return isPaused() || !isDemoTurn;
     }
 
     private void silenceAllChannels() {
-        if (musicData != null && musicData.getScc() != null) {
-            cmx.smfread(musicData.getScc());
+        if (musicData != null) {
+            javax.sound.midi.Sequence silentSeq = musicData.getSilentSequence();
+            if (silentSeq != null) {
+                cmx.smfread(silentSeq);
+                return;
+            }
+            if (musicData.getScc() != null) {
+                cmx.smfread(musicData.getScc());
+            }
         }
     }
 
@@ -639,7 +814,22 @@ public class MyApp extends ImageNotePianoRoll {
         }
     }
 
+    private void prepareInitialDemoBlock() {
+        if (!(dataModel instanceof PianoRollDataModelMultiChannel dataModelMultiChannel)) {
+            return;
+        }
+        long measureTicks = (long) dataModelMultiChannel.getBeatNum() * dataModelMultiChannel.getScc().getDivision();
+        long pickup = getPickupTicks();
+        long blockStartTick = ScoreNotationHelper.getDemoBlockStartTick(0, measureTicks, pickup);
+        long blockEndTick = ScoreNotationHelper.getDemoBlockEndTick(0, measureTicks, pickup);
+        prepareDemoTurn(blockStartTick, blockEndTick);
+        if (performanceData != null) {
+            performanceData.setNotesToPlayForRange(blockStartTick, blockEndTick);
+        }
+    }
+
     void setAppMode(int modeIndex) {
+        setPaused(true);
         stopMusic();
         silenceAllChannels();
         loopCount = 0;
@@ -649,20 +839,14 @@ public class MyApp extends ImageNotePianoRoll {
 
         currentMode = modeIndex;
         rhythmMode = (modeIndex == 1);
+        proposedMode = (modeIndex == 1);
+        experimentCondition = (modeIndex == 1) ? "PROPOSED" : "COMPARISON";
+        syncGazeLogState();
         twoMeasureRepeatMode = true;
         isDemoTurn = true;
         currentBlockIndex = 0;
 
-        if (dataModel != null) {
-            PianoRollDataModelMultiChannel dataModelMultiChannel = (PianoRollDataModelMultiChannel) dataModel;
-            int division = dataModelMultiChannel.getScc().getDivision();
-            int beatNum = dataModelMultiChannel.getBeatNum();
-            int twoMeasureTicks = beatNum * division * 2;
-            prepareDemoTurn(0, twoMeasureTicks);
-            if (performanceData != null) {
-                performanceData.setNotesToPlayForRange(0, twoMeasureTicks);
-            }
-        }
+        prepareInitialDemoBlock();
 
         cmx.setTickPosition(0);
         lastTickPosition = 0;
@@ -675,22 +859,7 @@ public class MyApp extends ImageNotePianoRoll {
     public void drawCurrentNote() {
         super.drawCurrentNote();
 
-        // お手本ターン中は、今鳴っているお手本の鍵盤位置を鮮やかなネオンブルーで光らせる
-        if (isDemoTurn && dataModel != null) {
-            long tickPosition = cmx.getTickPosition();
-            PianoRollDataModelMultiChannel dataModelMultiChannel = (PianoRollDataModelMultiChannel) dataModel;
-
-            for (jp.kthrlab.pianoroll.Channel channel : dataModelMultiChannel.getChannels()) {
-                var part = dataModelMultiChannel.getPart(channel.channel_number);
-                if (part == null || part.getNoteOnlyList() == null) continue;
-
-                for (var note : part.getNoteOnlyList()) {
-                    if (tickPosition >= note.onset() && tickPosition <= note.offset()) {
-                        drawKeyHighlight(note.notenum());
-                    }
-                }
-            }
-        }
+        // お手本ターン中の鍵盤ハイライトは行わない（演奏時のみsuper.drawCurrentNoteでハイライト）
     }
 
     private void drawKeyHighlight(int currentNote) {
@@ -747,6 +916,12 @@ public class MyApp extends ImageNotePianoRoll {
         javax.swing.JMenuBar menuBar = new javax.swing.JMenuBar();
 
         javax.swing.JMenu settingsMenu = new javax.swing.JMenu("Options");
+        javax.swing.JMenuItem pauseItem = new javax.swing.JMenuItem("Pause / Resume (Space)");
+        pauseItem.addActionListener(e -> {
+            togglePause();
+        });
+        settingsMenu.add(pauseItem);
+
         javax.swing.JMenuItem saveMidiItem = new javax.swing.JMenuItem("Save MIDI (S)");
         saveMidiItem.addActionListener(e -> {
             stopMusic();
@@ -780,6 +955,7 @@ public class MyApp extends ImageNotePianoRoll {
 
     public void setHand(HandMode hand) {
         if (this.currentHand == hand) return;
+        setPaused(true);
         stopMusic();
         silenceAllChannels();
         this.currentHand = hand;
@@ -854,7 +1030,7 @@ public class MyApp extends ImageNotePianoRoll {
         return new int[]{4, 4};
     }
 
-    private static final List<SongConfig> RIGHT_SONGS = List.of(
+    static final List<SongConfig> RIGHT_SONGS = List.of(
         new SongConfig(
             "きらきら星 (Kirakira)",
             "kirakira2.mid",
@@ -895,7 +1071,7 @@ public class MyApp extends ImageNotePianoRoll {
         ),
         new SongConfig(
             "練習曲3 (Ex3)",
-            "ex3.mid",
+            "new_ex3_17.mid",
             new String[]{
                 "/ex3_0to2.pdf", "/ex3_3to5.pdf", "/ex3_6to11.pdf", "/ex3_12.pdf",
                 "/ex3_13to15.pdf", "/ex3_16to18.pdf", "/ex3_19to24.pdf", "/ex3_25to26.pdf",
@@ -903,11 +1079,11 @@ public class MyApp extends ImageNotePianoRoll {
                 "/ex3_46to48.pdf", "/ex3_49to51.pdf", "/ex3_52to57.pdf", "/ex3_58.pdf"
             },
             HandMode.RIGHT,
-            3, 4
+            4, 4
         ),
         new SongConfig(
             "練習曲4 (Ex4)",
-            "ex4.mid",
+            "new_ex4_37.mid",
             new String[]{
                 "/ex4_0to5.pdf", "/ex4_6to8.pdf", "/ex4_9to13.pdf", "/ex4_14to15.pdf",
                 "/ex4_16to21.pdf", "/ex4_22to24.pdf", "/ex4_25to29.pdf", "/ex4_30.pdf",
@@ -917,7 +1093,7 @@ public class MyApp extends ImageNotePianoRoll {
                 "/ex4_81to86.pdf", "/ex4_87to89.pdf", "/ex4_90to94.pdf", "/ex4_95.pdf"
             },
             HandMode.RIGHT,
-            3, 4
+            4, 4
         ),
         new SongConfig(
             "練習曲5 (Ex5)",
@@ -933,7 +1109,7 @@ public class MyApp extends ImageNotePianoRoll {
         ),
         new SongConfig(
             "練習曲6 (Ex6)",
-            "ex6.mid",
+            "new_ex6__56.mid",
             new String[]{
                 "/ex6_0to3.pdf", "/ex6_4to6.pdf", "/ex6_7to9.pdf", "/ex6_10.pdf",
                 "/ex6_11to14.pdf", "/ex6_15to17.pdf", "/ex6_18to21.pdf", "/ex6_22to23.pdf",
@@ -941,11 +1117,11 @@ public class MyApp extends ImageNotePianoRoll {
                 "/ex6_40to44.pdf", "/ex6_45to50.pdf", "/ex6_51to54.pdf", "/ex6_55to57.pdf"
             },
             HandMode.RIGHT,
-            3, 4
+            4, 4
         )
     );
 
-    private static final List<SongConfig> LEFT_SONGS = List.of(
+    static final List<SongConfig> LEFT_SONGS = List.of(
         new SongConfig(
             "きらきら星 (Kirakira)",
             "kirakira_L.mid",
@@ -955,7 +1131,47 @@ public class MyApp extends ImageNotePianoRoll {
         )
     );
 
+    private static boolean consoleOutputFilterInstalled = false;
+
+    static synchronized void installConsoleOutputFilter() {
+        if (consoleOutputFilterInstalled) {
+            return;
+        }
+        System.setOut(createFilteredPrintStream(System.out, "isNowPlaying(): "));
+        System.setErr(createFilteredPrintStream(System.err, "(SMFPlayer) start playing"));
+        consoleOutputFilterInstalled = true;
+    }
+
+    static PrintStream createFilteredPrintStream(PrintStream delegate, String suppressedPrefix) {
+        return new PrintStream(delegate, true) {
+            @Override
+            public void println(String x) {
+                if (x != null && x.startsWith(suppressedPrefix)) {
+                    return;
+                }
+                delegate.println(x);
+            }
+
+            @Override
+            public void println(Object x) {
+                if (x != null && String.valueOf(x).startsWith(suppressedPrefix)) {
+                    return;
+                }
+                delegate.println(x);
+            }
+
+            @Override
+            public void print(String s) {
+                if (s != null && s.startsWith(suppressedPrefix)) {
+                    return;
+                }
+                delegate.print(s);
+            }
+        };
+    }
+
     public static void main(String[] args) {
+        installConsoleOutputFilter();
         PApplet.main(new String[] { MyApp.class.getName() });
     }
 
@@ -965,6 +1181,16 @@ public class MyApp extends ImageNotePianoRoll {
         switch (keyCode) {
             case ENTER -> startMusic();
             case BACKSPACE -> stopMusic();
+            //case ENTER -> setPaused(false);
+            //case BACKSPACE -> setPaused(true);
+        }
+
+        if (key == ' ') {
+            togglePause();
+        }
+
+        if (key == 'p' || key == 'P') {
+            togglePause();
         }
 
         if (key == 's' || key == 'S') {
@@ -987,7 +1213,7 @@ public class MyApp extends ImageNotePianoRoll {
                 String currentPhase = gazeReceiver.getPhase();
                 String nextPhase = "PRACTICE".equalsIgnoreCase(currentPhase) ? "TEST" : "PRACTICE";
                 gazeReceiver.setPhase(nextPhase);
-                System.out.println("[Gaze] フェーズを切り替えました: " + nextPhase);
+                //System.out.println("[Gaze] フェーズを切り替えました: " + nextPhase);
             }
         }
     }
@@ -1001,11 +1227,13 @@ public class MyApp extends ImageNotePianoRoll {
     }
 
     private void loadSong(SongConfig song) {
+        setPaused(true);
         stopMusic();
         this.currentSongConfig = song;
         this.currentHand = song.hand;
         setHandMode(song.hand);
         setBeatDenom(song.beatDenom);
+        setPickupTicks(ScoreNotationHelper.detectPickupTicks(song.midiFile));
 
         musicData = new MusicData(
                 song.midiFile,
@@ -1103,19 +1331,11 @@ public class MyApp extends ImageNotePianoRoll {
         currentBlockIndex = 0;
 
         twoMeasureRepeatMode = true;
-        PianoRollDataModelMultiChannel dataModelMultiChannel = (PianoRollDataModelMultiChannel) dataModel;
-        if (dataModelMultiChannel != null) {
-            int division = dataModelMultiChannel.getScc().getDivision();
-            int beatNum = dataModelMultiChannel.getBeatNum();
-            int twoMeasureTicks = beatNum * division * 2;
-            prepareDemoTurn(0, twoMeasureTicks);
-            if (performanceData != null) {
-                performanceData.setNotesToPlayForRange(0, twoMeasureTicks);
-            }
-        }
+        prepareInitialDemoBlock();
         
         if (rhythmJudge != null) {
             rhythmJudge.reset();
         }
+        syncGazeLogState();
     }
 }

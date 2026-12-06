@@ -19,6 +19,12 @@ import argparse
 import shutil
 from pathlib import Path
 import ctypes
+
+# 標準出力・エラー出力をラインバッファリングに設定 (子プロセス実行時も即座に出力されるようにする)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
 from ctypes import (
     c_void_p,
     c_char_p,
@@ -125,6 +131,15 @@ def print_nuget_instructions():
 
 
 # Tobii 構造体定義
+class TobiiVersion(ctypes.Structure):
+    _fields_ = [
+        ("major", c_int),
+        ("minor", c_int),
+        ("revision", c_int),
+        ("build", c_int),
+    ]
+
+
 class TobiiGazePoint(ctypes.Structure):
     _fields_ = [
         ("timestamp_us", c_int64),
@@ -136,6 +151,10 @@ class TobiiGazePoint(ctypes.Structure):
 # コールバック型定義
 GazePointCallback = CFUNCTYPE(None, POINTER(TobiiGazePoint), c_void_p)
 DeviceUrlCallback = CFUNCTYPE(None, c_char_p, c_void_p)
+
+# Tobii Field of Use 定義 (v4+)
+TOBII_FIELD_OF_USE_INTERACTIVE = 1
+TOBII_FIELD_OF_USE_ANALYTICAL = 2
 
 
 def setup_tobii_lib(dll_path: Path):
@@ -151,6 +170,19 @@ def setup_tobii_lib(dll_path: Path):
     lib.tobii_error_message.argtypes = [c_int]
     lib.tobii_error_message.restype = c_char_p
 
+    # tobii_get_api_version
+    lib.tobii_get_api_version.argtypes = [POINTER(TobiiVersion)]
+    lib.tobii_get_api_version.restype = c_int
+
+    api_version = TobiiVersion()
+    err = lib.tobii_get_api_version(byref(api_version))
+    if err == 0:
+        lib.api_version = api_version
+        print(f"[*] Tobii API バージョン: {api_version.major}.{api_version.minor}.{api_version.revision}.{api_version.build}")
+    else:
+        lib.api_version = None
+        print(f"[!] APIバージョンの取得に失敗しました (エラーコード: {err})")
+
     # tobii_api_create / tobii_api_destroy
     lib.tobii_api_create.argtypes = [POINTER(c_void_p), c_void_p, c_void_p]
     lib.tobii_api_create.restype = c_int
@@ -163,7 +195,11 @@ def setup_tobii_lib(dll_path: Path):
     lib.tobii_enumerate_local_device_urls.restype = c_int
 
     # tobii_device_create / tobii_device_destroy
-    lib.tobii_device_create.argtypes = [c_void_p, c_char_p, POINTER(c_void_p)]
+    # メジャーバージョンが 4 以上なら 4引数 (field_of_use あり)、3 以下なら 3引数 (field_of_use なし)
+    if lib.api_version and lib.api_version.major >= 4:
+        lib.tobii_device_create.argtypes = [c_void_p, c_char_p, c_int, POINTER(c_void_p)]
+    else:
+        lib.tobii_device_create.argtypes = [c_void_p, c_char_p, POINTER(c_void_p)]
     lib.tobii_device_create.restype = c_int
 
     lib.tobii_device_destroy.argtypes = [c_void_p]
@@ -274,7 +310,12 @@ def run_tobii_tracker(sock: socket.socket, target_ip: str, target_port: int, dll
     print(f"[+] デバイスを発見しました: {dev_str}")
 
     device = c_void_p()
-    err = lib.tobii_device_create(api, device_url, byref(device))
+    if lib.api_version and lib.api_version.major >= 4:
+        # メジャーバージョン 4 以上: 4引数 (field_of_use あり)
+        err = lib.tobii_device_create(api, device_url, TOBII_FIELD_OF_USE_INTERACTIVE, byref(device))
+    else:
+        # メジャーバージョン 3 以下: 3引数 (field_of_use なし)
+        err = lib.tobii_device_create(api, device_url, byref(device))
     check_tobii_error(lib, err, "tobii_device_create")
 
     send_count = 0

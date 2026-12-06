@@ -1,6 +1,5 @@
 package jp.kthrlab.pianoroll.processing;
 
-import java.awt.Frame;
 import java.awt.GraphicsDevice;
 import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
@@ -21,20 +20,21 @@ public class PAppletPianoRoll extends PApplet implements PianoRoll {
         GraphicsDevice gd = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice();
         Rectangle usableBounds = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
 
-        Frame frame = new Frame();
-        frame.setUndecorated(false);
-        frame.setSize(0, 0);
-        frame.setVisible(true);
+        //Frame frame = new Frame();
+        //frame.setUndecorated(false);
+        //frame.setSize(0, 0);
+        //frame.setVisible(true);
+//
+        //size((int) usableBounds.width, (int) (usableBounds.height - frame.getInsets().top));
 
-        size((int) usableBounds.width, (int) (usableBounds.height - frame.getInsets().top));
-
-        frame.dispose();
+        fullScreen();
+        //frame.dispose();
     }
 
     @Override
     public void setup() {
         background(255);
-        windowMove(0, 0);
+        //windowMove(0, 0);
     }
 
     @Override

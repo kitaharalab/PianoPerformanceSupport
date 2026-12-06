@@ -23,6 +23,10 @@ public interface IMusicData {
 
     SCC getSccForDemoBlock(long blockStartTick, long blockEndTick);
 
+    default javax.sound.midi.Sequence getSilentSequence() {
+        return null;
+    }
+
     void setScc(SCC scc);
 
 //    /**

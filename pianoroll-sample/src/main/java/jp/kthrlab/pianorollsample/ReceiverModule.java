@@ -17,6 +17,7 @@ public class ReceiverModule extends SPModule {
     private MidiRecorder midiRecorder;
     private PerformanceData performanceData;
     private GazeReceiver gazeReceiver;
+    private MyApp app;
 
     SCCDataSet sccDataSet;
     private static long currentTickPosition = 0;
@@ -49,6 +50,10 @@ public class ReceiverModule extends SPModule {
         this.gazeReceiver = gazeReceiver;
     }
 
+    public void setApp(MyApp app) {
+        this.app = app;
+    }
+
     public void updatePerformanceData(PerformanceData performanceData) {
         this.performanceData = performanceData;
     }
@@ -74,20 +79,23 @@ public class ReceiverModule extends SPModule {
             }
             CurrentInputState.setCurrentNote(inputPitch);
 
-            jp.crestmuse.cmx.elements.MutableNote targetNote = null;
-            if (performanceData != null) {
-                targetNote = performanceData.getNextNoteToPlay(inputPitch);
-            }
+            // 一時中断中でない場合のみ、練習進行・正解ノート判定を行う
+            if (app == null || !app.isPaused()) {
+                jp.crestmuse.cmx.elements.MutableNote targetNote = null;
+                if (performanceData != null) {
+                    targetNote = performanceData.getNextNoteToPlay(inputPitch);
+                }
 
-            if (targetNote != null) {
-                long targetOnset = targetNote.onset();
-                lastCorrectOnset = targetOnset;
-                requestStop(false); // 停止フラグ解除
-                cmx.playMusic();
-            } else {
-                // 不正ノートなら停止
-                requestStop(true); // 停止フラグセット
-                cmx.stopMusic();
+                if (targetNote != null) {
+                    long targetOnset = targetNote.onset();
+                    lastCorrectOnset = targetOnset;
+                    requestStop(false); // 停止フラグ解除
+                    cmx.playMusic();
+                } else {
+                    // 不正ノートなら停止
+                    requestStop(true); // 停止フラグセット
+                    cmx.stopMusic();
+                }
             }
         }
         // NOTE OFF
